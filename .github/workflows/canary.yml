@@ -23,8 +23,6 @@ concurrency:
 jobs:
   canaries:
     runs-on: ubuntu-latest
-    env:
-      APIKEY: ${{ vars.APIKEY }}
     strategy:
       fail-fast: false
 
@@ -100,20 +98,38 @@ jobs:
           migrate="$GITHUB_WORKSPACE/devices/migrate.sh"
           modellist="$GITHUB_WORKSPACE/devices/model.list"
 
-          checkAPI="$( curl -s https://flash.android.com/ | grep -o '<body data-client-config=.*' | cut -d\; -f2 | cut -d\& -f1 )"
-          if [[ "$checkAPI" != "$APIKEY" ]]; then
-            echo "NEWAPIKEY=$checkAPI" >> $GITHUB_ENV
-            echo "NEWAPI=1" >> $GITHUB_ENV
-          else
-            echo "NEWAPI=0" >> $GITHUB_ENV
+          # Fetch the current Flash Station API key dynamically.
+          flashPage="$(curl -fsS https://flash.android.com/)" || {
+            echo "ERROR: Unable to load Android Flash Station."
+            exit 1
+          }
+
+          checkAPI="$(grep -o '<body data-client-config=.*' <<< "$flashPage" | cut -d\; -f2 | cut -d\& -f1)"
+          if [[ -z "$checkAPI" ]]; then
+            echo "ERROR: Failed to extract Flash Station API key."
+            exit 1
           fi
 
+          APIKEY="$checkAPI"
+          unset flashPage checkAPI
+
+          # Fetch and validate Flash Station builds for each product.
           chunkSize=$(( 8 * 1024 * 1024 ))
           index=0
           updatedFiles=0
           for product in $PRODUCTS; do
             echo -e "\n"
-            activeJson=$( curl -s --header 'Referer: https://flash.android.com' "https://content-flashstation-pa.googleapis.com/v1/builds?product=$product&key=$APIKEY" | jq -c '.flashstationBuild.[] | select( .previewMetadata.active ) | .licenseText = [ "sure" ]' )
+            response="$(curl -fsS --header 'Referer: https://flash.android.com' "https://content-flashstation-pa.googleapis.com/v1/builds?product=$product&key=$APIKEY")" || {
+              echo "ERROR: Flash Station request failed for $product."
+              exit 1
+            }
+
+            if ! jq -e '.flashstationBuild | type == "array"' <<< "$response" >/dev/null; then
+              echo "ERROR: Invalid Flash Station response for $product (flashstationBuild is missing or is not an array)."
+              exit 1
+            fi
+
+            activeJson="$(jq -c '.flashstationBuild[] | select(.previewMetadata.active) | .licenseText = [ "sure" ]' <<< "$response")"
             jq '.' <<< "$activeJson"
 
             let index++
@@ -277,9 +293,7 @@ jobs:
 
             if [[ $( jq -c --arg D "${product%_*}" '.canaries.[($D)]?' "$catalog" ) == "null" ]]; then
               # Pull any existing history of new device(s)
-              curl -s --header 'Referer: https://flash.android.com' \
-                      "https://content-flashstation-pa.googleapis.com/v1/builds?product=${product}&key=$APIKEY" | \
-                      jq -c '.flashstationBuild | .[].licenseText = [ "sure" ]' > dev.json
+              jq -c '.flashstationBuild | .[].licenseText = [ "sure" ]' <<< "$response" > dev.json
                       
               jq 'reduce (.[] | select( .previewMetadata.canary? ) | {"releaseId":(.previewMetadata.id), "target":(.target), "buildName":(.releaseCandidateName), "buildId":(.buildId), "url":(.factoryImageDownloadUrl)}) as $obj ([]; . += [$obj])' dev.json > can.json
               jq 'reduce (.[] | select( .previewMetadata.canary? | not ) | {"releaseId":(.previewMetadata.id), "target":(.target), "buildName":(.releaseCandidateName), "buildId":(.buildId), "url":(.factoryImageDownloadUrl)}) as $obj ([]; . += [$obj])' dev.json > bet.json
@@ -341,19 +355,3 @@ jobs:
             devices/
             betas/
             catalog.json
-
-      - name: Discord Notification
-        if: env.UPDATED_FILES > 0 || env.NEWAPI > 0
-        env:
-          DISCORD_WH: ${{ secrets.DISCORD_WH }}
-        run: |
-          if [[ -z "$DISCORD_WH" ]]; then exit 0; fi
-
-          if [[ "$UPDATED_FILES" -gt 0 ]]; then
-            curl -s -X POST -o /dev/null -F 'payload_json="{\"content\":\"New Canaries/Betas!\"}"' "$DISCORD_WH"
-          fi
-
-          if [[ "$NEWAPI" -gt 0 ]]; then
-            whdata="{\"content\":\"New API Key Found!\n$NEWAPIKEY\"}"
-            curl -s -X POST -o /dev/null -F "payload_json=${whdata}" "$DISCORD_WH"
-          fi
