@@ -20,6 +20,9 @@ concurrency:
   group: no-dup
   cancel-in-progress: false
 
+permissions:
+  contents: write
+
 jobs:
   canaries:
     runs-on: ubuntu-latest
